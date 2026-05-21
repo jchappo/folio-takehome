@@ -382,7 +382,7 @@ focused assertions rather than adding a new test framework.
    publish time.
 3. Share creation audit details do not include the share token.
 
-## Manual Verification Plan
+## Automated Browser Verification Plan
 
 Run the app:
 
@@ -390,29 +390,48 @@ Run the app:
 docker compose up
 ```
 
-Then verify:
+Add Playwright coverage for the browser-visible workflows. These tests can live
+under `tests/browser/folio.spec.ts` or another small Playwright test directory if
+Node tooling is added. The tests should run against `http://localhost:8000`
+after `docker compose up` has started the PHP server.
 
-1. Admin page loads.
-2. Seeded document has a readable ID.
-3. Create a new document.
-4. Search for it by lowercase, uppercase, and partial title.
-5. Create an immediate share and open the generated link.
-6. Create a future scheduled share and open the generated link.
-7. Confirm future share returns a not-yet-available page.
-8. Confirm no document body is shown before publish time.
-9. Confirm generated links include both `id` and `token`.
-10. Confirm old token-only links still work while unredeemed.
-11. Confirm future-share pages do not expose title, body, recipient email, or
-    public ID before publish time.
-12. Confirm audit log entries do not include share tokens.
-13. Confirm opening an available share once renders the document and opening it
-    again shows an expired/generic unavailable response.
-14. Confirm opening a future scheduled share does not consume the share.
+Playwright assertions:
+
+1. Navigate to `/admin.php` and assert the admin page title, new-document form,
+   and documents table are visible.
+2. Assert the seeded document row displays a readable public ID matching the
+   allowed format, such as `/^FOLIO-[A-Z0-9]+$/`.
+3. Fill the new-document form, submit it, and assert the created document
+   appears in the table with a generated public ID.
+4. Exercise title search with lowercase, uppercase, and partial queries; assert
+   the created document remains visible and unrelated documents are hidden.
+5. Create an immediate share, extract the generated link from the success
+   banner, open it in a new page, and assert the document body renders.
+6. Create a future scheduled share, extract the generated link, open it, and
+   assert the response status is `403`.
+7. Assert the future scheduled share page renders the not-yet-available message.
+8. Assert the future scheduled share page does not contain the document body.
+9. Assert generated share links include both `id=<public_id>` and `token=...`.
+10. Convert an unredeemed generated link to token-only form, open it, and assert
+    it works before redemption.
+11. Assert future scheduled share pages do not contain the document title,
+    document body, recipient email, or public ID before publish time.
+12. Trigger share creation, then inspect audit rows through a small test-only
+    helper endpoint or a PHP test command invoked from Playwright setup; assert
+    audit details do not include the generated share token.
+13. Open an available share once and assert the document renders; open the same
+    link again and assert the expired/generic unavailable response renders
+    instead of the document.
+14. Open a future scheduled share, assert it is unavailable, then move its
+    `publish_at` into the past through a test fixture/helper and assert the same
+    share can still be opened once. This proves pre-publish access did not set
+    `redeemed_at`.
 
 Run tests:
 
 ```sh
 docker compose exec app php tests/test.php
+npx playwright test
 ```
 
 ## Risks And Tradeoffs
