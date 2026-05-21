@@ -132,6 +132,14 @@ a:hover { color: var(--accent-hover); }
     margin-bottom: 1rem;
 }
 
+.search-form {
+    margin-bottom: 1rem;
+}
+
+.search-reset {
+    margin-left: 0.75rem;
+}
+
 .form-field label {
     display: block;
     font-weight: 500;
