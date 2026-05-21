@@ -43,23 +43,33 @@ Reasoning:
 - Opaque share tokens should remain the access-control mechanism.
 - Combining both gives staff and recipients a recognizable URL while retaining
   unguessable access.
+- IDs derived from document titles can leak sensitive metadata through browser
+  history, server logs, email scanners, analytics, and referrers. Public IDs
+  should not be generated from titles unless staff explicitly choose that value
+  and understand it will be visible in URLs.
 
 Implementation decision:
 
 - Add `documents.public_id TEXT`.
 - Add a unique index on `documents.public_id`.
-- Generate public IDs from document titles, with a short random suffix when
-  needed to avoid collisions.
+- Generate public IDs as neutral, non-title-derived codes such as `FOLIO-7QX4`
+  or `FOLIO-9KD2`. Use a safe allowlist of uppercase letters and digits that
+  avoids visually confusing characters where practical.
+- Public IDs are UX context only. They are not an authorization factor. The
+  token is the sole bearer secret.
 - Prefer URL shape:
 
 ```text
-/view.php?id=welcome-packet-7q4&token=<opaque-token>
+/view.php?id=FOLIO-7QX4&token=<opaque-token>
 ```
 
 - `token` remains required.
 - If both `id` and `token` are present, they must refer to the same document.
 - Existing `view.php?token=...` links can remain valid for backward
-  compatibility.
+  compatibility while unredeemed, but this means `id` cannot be treated as a
+  required second factor.
+- Keep token generation at least 128 bits from `random_bytes`.
+- Do not store or emit share tokens in audit logs.
 
 ### Share By Name
 
@@ -76,7 +86,11 @@ Reasoning:
 Implementation decision:
 
 - Add a search input to the admin document list.
-- Search query filters documents with `LOWER(title) LIKE '%' || LOWER(?) || '%'`.
+- Search query filters documents with
+  `LOWER(title) LIKE '%' || LOWER(?) || '%' ESCAPE '\'`.
+- Escape SQL `LIKE` wildcard characters in user input so search behaves as
+  literal substring search. Parameter binding still protects against SQL
+  injection; wildcard escaping protects expected search semantics.
 - Preserve the existing table and "Create share" workflow.
 - If time allows, also support a searchable document picker in `share.php` when
   no `doc` parameter is provided.
@@ -91,14 +105,33 @@ Reasoning:
 - The recipient has a valid token, but access is not allowed until the publish
   time.
 - A normal rendered page gives a better recipient experience than a bare error.
+- `403` does confirm that the token is valid. That is acceptable here because
+  the token is already a high-entropy bearer secret, but the page should not
+  expose document title, body, recipient email, public ID, or other sensitive
+  metadata before the share is available.
 
 Implementation decision:
 
 - Return `403`.
 - Render a "not yet available" message.
 - Show the availability time in America/Chicago.
-- Do not render the document body before publish time.
-- Avoid exposing unnecessary document details before access is allowed.
+- Do not render the document title, body, recipient email, or public ID before
+  publish time.
+- If stricter anti-enumeration behavior is desired later, use the same generic
+  response for missing, mismatched, and not-yet-available links.
+
+### One-Time Link Semantics
+
+The README describes share links as one-time links, but the current app does not
+track whether a share has been viewed. Implement strict one-time consumption as
+part of the share access model.
+
+Implementation decision:
+
+- Add `shares.redeemed_at TEXT NULL`.
+- On first successful available view, set `redeemed_at` to UTC current time.
+- Reject subsequent views with a generic unavailable/expired message.
+- Do not mark a share redeemed when it is viewed before `publish_at`.
 
 ## Migration Plan
 
@@ -110,6 +143,7 @@ Proposed files:
 migrations/
   001_add_share_publish_at.sql
   002_add_document_public_id.sql
+  003_add_share_redeemed_at.sql
 scripts/
   migrate.php
 ```
@@ -167,10 +201,20 @@ ALTER TABLE documents ADD COLUMN public_id TEXT;
 CREATE UNIQUE INDEX idx_documents_public_id ON documents(public_id);
 ```
 
-Backfill should happen in PHP after migration, because generating slugs and
-handling collisions is application logic. In a production system this would be
-a dedicated data migration step. For this repo, a helper can fill missing
-`public_id` values when seeding and before rendering/admin operations.
+Backfill should happen in PHP after migration, because generating neutral
+readable codes and handling collisions is application logic. In a production
+system this would be a dedicated data migration step. For this repo, a helper
+can fill missing `public_id` values when seeding and before rendering/admin
+operations.
+
+### Migration 003: One-Time Share Redemption
+
+```sql
+ALTER TABLE shares ADD COLUMN redeemed_at TEXT;
+```
+
+No backfill required. Existing shares are unredeemed because `redeemed_at IS
+NULL`.
 
 ## Code Plan
 
@@ -187,9 +231,10 @@ function parse_chicago_datetime_to_utc(?string $value): ?string;
 function format_utc_for_chicago(?string $value): ?string;
 function utc_now(): string;
 function share_is_available(?string $publishAtUtc): bool;
-function slugify_title(string $title): string;
-function generate_public_id(PDO $db, string $title): string;
+function share_is_redeemed(?string $redeemedAtUtc): bool;
+function generate_public_id(PDO $db): string;
 function ensure_document_public_ids(): void;
+function escape_like(string $value): string;
 ```
 
 Keep helpers small and testable.
@@ -201,18 +246,21 @@ Important timezone behavior:
 - Store with UTC timezone and `Y-m-d H:i:s`.
 - Render with America/Chicago and a human-friendly format such as
   `May 21, 2026 9:30 AM CDT`.
+- Reject nonexistent or ambiguous local times around daylight-saving transitions
+  rather than silently normalizing to a different instant.
 
 ### Admin Document Creation
 
 Update `public/admin.php`:
 
-1. Generate `public_id` when creating a document.
+1. Generate a neutral, non-title-derived `public_id` when creating a document.
 2. Insert `public_id` with title, body, and creator.
 3. Audit log document creation with `title` and `public_id`.
 4. Show readable ID in the document table instead of, or alongside, integer ID.
 5. Add document title search:
    - Read `q` from `$_GET`.
    - Use parameterized SQL.
+   - Escape `%`, `_`, and the chosen escape character before using `LIKE`.
    - Preserve existing default ordering.
 6. Show a useful empty state when no documents match the query.
 
@@ -223,12 +271,14 @@ Update `public/share.php`:
 1. Continue loading the document by internal integer ID for staff actions.
 2. Add optional `publish_at` field to the share form.
 3. Parse entered America/Chicago time to UTC.
-4. Insert `shares.publish_at` with document ID, token, and recipient email.
+4. Insert `shares.publish_at` and `shares.redeemed_at` with document ID, token,
+   and recipient email. New shares start with `redeemed_at = NULL`.
 5. Audit log share creation with:
    - `document_id`
    - `document_public_id`
    - `recipient_email`
    - `publish_at`
+   - Do not include the share token.
 6. Show the generated share link using both readable ID and token:
 
 ```text
@@ -243,7 +293,9 @@ Validation:
 - Recipient email is required.
 - Publish time is optional.
 - Invalid datetime input returns a form error.
-- A past publish time can be allowed and treated as immediately available.
+- Nonexistent or ambiguous America/Chicago local times return a form error.
+- Past publish times should be rejected as likely staff mistakes. Staff can
+  leave the field blank for immediate availability.
 
 ### Recipient View
 
@@ -257,13 +309,24 @@ Update `public/view.php`:
    - Return `403`.
    - Render "This document is not available yet."
    - Render scheduled time in America/Chicago.
-   - Do not render body.
-6. If available, render document as today.
+   - Do not render title, body, recipient email, or public ID.
+6. If `redeemed_at` is already set:
+   - Return `404` or a generic expired-link response.
+   - Do not reveal whether the token was once valid.
+7. If available and unredeemed:
+   - Atomically set `redeemed_at` to UTC current time with a conditional update
+     such as `UPDATE shares SET redeemed_at = ? WHERE id = ? AND redeemed_at IS
+     NULL`.
+   - Render the document only if the conditional update affects one row.
+   - If the conditional update affects zero rows, treat the link as already
+     redeemed and do not render the document.
 
 Backward compatibility:
 
-- Keep existing `view.php?token=...` working.
+- Keep existing `view.php?token=...` working for unredeemed shares.
 - New generated links should include both `id` and `token`.
+- Document that backward compatibility means token-only links remain fully
+  authorized; readable IDs are not a security factor.
 
 ## Test Plan
 
@@ -275,7 +338,8 @@ focused assertions rather than adding a new test framework.
 1. Seeding succeeds after migrations run.
 2. `shares` has a `publish_at` column.
 3. `documents` has a `public_id` column.
-4. `schema_migrations` contains applied migration versions.
+4. `shares` has a `redeemed_at` column.
+5. `schema_migrations` contains applied migration versions.
 
 ### Scheduled Share Tests
 
@@ -285,27 +349,38 @@ focused assertions rather than adding a new test framework.
 4. Parsing `datetime-local` America/Chicago input stores the expected UTC time.
 5. Formatting stored UTC renders America/Chicago time.
 6. Share creation audit details include `publish_at`.
+7. Ambiguous or nonexistent America/Chicago local times are rejected.
+8. Past staff-entered publish times are rejected.
+9. Viewing a future scheduled share does not set `redeemed_at`.
+10. Viewing an available unredeemed share sets `redeemed_at`.
+11. Viewing an already redeemed share does not render the document.
+12. Redemption uses a conditional update so an already redeemed row cannot be
+    redeemed twice.
 
 ### Human-Readable ID Tests
 
 1. Creating a document assigns a non-empty public ID.
-2. Public ID is slug-like and readable.
-3. Duplicate titles produce unique public IDs.
+2. Public ID is neutral, readable, and does not contain title words.
+3. Multiple documents, including duplicate-title documents, receive unique
+   public IDs.
 4. Valid `token + public_id` resolves to the document.
 5. Valid token with wrong public ID does not resolve.
-6. Existing token-only URL remains valid.
+6. Existing token-only URL remains valid while the share is unredeemed.
+7. Public ID contains only allowlisted URL-safe characters.
 
 ### Share Search Tests
 
 1. Searching a partial title returns the matching document.
 2. Search is case-insensitive.
 3. Non-matching search does not return unrelated documents.
+4. Searches containing `%` and `_` are treated literally.
 
 ### Audit Tests
 
 1. Document creation logs `create/document` with title and public ID.
 2. Share creation logs `create/share` with recipient email, document ID, and
    publish time.
+3. Share creation audit details do not include the share token.
 
 ## Manual Verification Plan
 
@@ -326,7 +401,13 @@ Then verify:
 7. Confirm future share returns a not-yet-available page.
 8. Confirm no document body is shown before publish time.
 9. Confirm generated links include both `id` and `token`.
-10. Confirm old token-only links still work.
+10. Confirm old token-only links still work while unredeemed.
+11. Confirm future-share pages do not expose title, body, recipient email, or
+    public ID before publish time.
+12. Confirm audit log entries do not include share tokens.
+13. Confirm opening an available share once renders the document and opening it
+    again shows an expired/generic unavailable response.
+14. Confirm opening a future scheduled share does not consume the share.
 
 Run tests:
 
@@ -343,18 +424,33 @@ backfills are clumsy. Keeping `public_id` nullable in DDL and enforcing it in
 application code is acceptable for this small repo. In a larger system, I would
 use explicit data migrations and stronger database constraints after backfill.
 
-### Public ID Guessability
+### Public ID Metadata And Guessability
 
 Readable IDs should not authorize access. The token remains the secret. This
 avoids making readable IDs long and awkward just to carry enough entropy.
+Readable IDs should also avoid title-derived text because URLs are commonly
+captured in logs and user agents. Use neutral generated codes and keep sensitive
+document names out of the URL.
 
 ### Timezone Ambiguity
 
 America/Chicago has daylight saving transitions. PHP's `DateTimeImmutable`
-handles normal conversions, but ambiguous fall-back times can still be tricky.
-For this exercise, accepting PHP's default interpretation is reasonable. In a
-larger production app, I would add explicit timezone display, clearer UI copy,
-and tests around DST boundaries.
+handles normal conversions, but ambiguous fall-back times and nonexistent
+spring-forward times can still be tricky. Treat this like production: validate
+round trips and reject ambiguous or nonexistent local times with a form error
+instead of silently normalizing them.
+
+### Share Token Exposure
+
+Share tokens are bearer secrets. Generated links must display them to staff once
+so they can send the link, but tokens should not be copied into audit logs or
+unnecessary server-side records beyond the `shares.token` column.
+
+### Redemption Race Conditions
+
+One-time links need atomic redemption. A read-then-update flow can let two
+near-simultaneous requests both render the document. Use a conditional update
+against `redeemed_at IS NULL` and render only after that update succeeds.
 
 ### Search Scope
 
@@ -367,18 +463,18 @@ staff need better ranking.
 1. Add migration runner and migration files.
 2. Add shared timezone and public ID helpers.
 3. Add scheduled share creation and recipient gating.
-4. Add readable document IDs to creation, display, and generated links.
-5. Add admin title search.
-6. Expand tests for migrations, scheduling, readable IDs, search, and audit log.
+4. Add one-time share redemption.
+5. Add readable document IDs to creation, display, and generated links.
+6. Add admin title search.
+7. Expand tests for migrations, scheduling, readable IDs, search, redemption,
+   and audit log.
 
 ## Open Follow-Up Decisions
 
 1. Should staff be able to edit a share's publish time after creating it?
-2. Should future scheduled shares expose the document title before availability,
-   or only show a generic unavailable message?
-3. Should past publish times be allowed as "available immediately" or rejected
-   as likely staff mistakes?
-4. Should the admin table display both internal integer ID and readable public
+2. Should missing, mismatched, and not-yet-available share links all use the
+   same generic response for stricter anti-enumeration behavior?
+3. Should the admin table display both internal integer ID and readable public
    ID, or hide the integer ID from the main workflow?
-5. Should search eventually move from admin filtering to a dedicated share
+4. Should search eventually move from admin filtering to a dedicated share
    picker flow?
